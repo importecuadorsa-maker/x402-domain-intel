@@ -18,7 +18,7 @@ export const PAY_TO = "0x2433dAA9832b62AA506C3691EE40141b549a2f96";
 export const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 export const BASE_NETWORK = "eip155:8453";
 export const DEFAULT_FACILITATOR = "https://facilitator.payai.network";
-export const VERSION = "0.1.0";
+export const VERSION = "0.1.1";
 const SERVER_DESCRIPTION = "Deterministic DNS, RDAP domain age, SPF/DMARC & TLS CT-log trust auditor (Remote MCP + x402).";
 
 const FETCH_TIMEOUT_MS = 7_500;
@@ -752,6 +752,15 @@ async function runEmailSecurity(rawDomain, fetchFn) {
   return analyzeEmailSecurity(norm.domain, mxRecords, txtRecords, dmarcTxt, mtaStsTxt, caaRecords);
 }
 
+export function normalizeCertSpotterRows(csRows) {
+  if (!Array.isArray(csRows)) return [];
+  return csRows.map((row) => ({
+    issuer_name: row?.issuer?.friendly_name || row?.issuer?.name || "Unknown",
+    name_value: Array.isArray(row?.dns_names) ? row.dns_names.join("\n") : "",
+    not_before: row?.not_before || null,
+  }));
+}
+
 async function runSslFootprint(rawDomain, fetchFn) {
   const norm = normalizeDomain(rawDomain);
   if (!norm.ok) throw new Error(`INVALID_ARG:${norm.reason}`);
@@ -767,9 +776,28 @@ async function runSslFootprint(rawDomain, fetchFn) {
   const caaRecords = dohCaa.answers.filter((a) => a.type === 257).map((a) => String(a.data));
   const aRecords = dohA.answers.filter((a) => a.type === 1).map((a) => String(a.data));
   const aaaaRecords = dohAAAA.answers.filter((a) => a.type === 28).map((a) => String(a.data));
-  const ctStatus = ctRes.ok && Array.isArray(ctRes.json) ? "ok" : ctRes.error || "unavailable";
 
-  return summarizeCtLogs(norm.domain, ctRes.ok ? ctRes.json : [], caaRecords, aRecords, aaaaRecords, ctStatus);
+  let rows = ctRes.ok && Array.isArray(ctRes.json) ? ctRes.json : null;
+  let ctStatus = rows ? "ok" : ctRes.error || "unavailable";
+  let ctProvider = rows ? "crt.sh" : null;
+
+  if (!rows) {
+    const csUrl = `https://api.certspotter.com/v1/issuances?domain=${encodeURIComponent(norm.domain)}&include_subdomains=true&expand=dns_names&expand=issuer`;
+    const csRes = await fetchJsonSafe(csUrl, fetchFn, "application/json", MAX_JSON_BYTES);
+    if (csRes.ok && Array.isArray(csRes.json)) {
+      rows = normalizeCertSpotterRows(csRes.json);
+      ctStatus = "ok";
+      ctProvider = "certspotter";
+    } else {
+      rows = [];
+      ctStatus = `${ctStatus}|certspotter:${csRes.error || "unavailable"}`;
+    }
+  }
+
+  return {
+    ct_provider: ctProvider,
+    ...summarizeCtLogs(norm.domain, rows, caaRecords, aRecords, aaaaRecords, ctStatus),
+  };
 }
 
 function buildBazaarExtension(meta) {
