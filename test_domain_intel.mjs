@@ -269,7 +269,39 @@ async function runTests() {
   const emptyCt = summarizeCtLogs("new.xyz", [], [], [], [], "ok", nowMs);
   assert.ok(emptyCt.risk_flags.includes("NO_PUBLIC_CT_CERTS_FOUND"));
 
-  console.log("ALL 8 x402-domain-intel TESTS PASSED");
+  // 9. Automatic Cert Spotter fallback when crt.sh returns 502
+  const fallbackFetch = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith("https://crt.sh/")) return new Response("Bad Gateway", { status: 502 });
+    if (u.startsWith("https://api.certspotter.com/v1/issuances")) {
+      return new Response(
+        JSON.stringify([
+          {
+            issuer: { friendly_name: "Let's Encrypt" },
+            dns_names: ["x402.org", "*.x402.org"],
+            not_before: recentCertIso,
+          },
+        ]),
+        { status: 200 }
+      );
+    }
+    return mockFetch(url, init);
+  };
+  const rSslFallback = await handleRequest(
+    new Request("https://domain.example/v1/domain/ssl-footprint?domain=x402.org", {
+      headers: { "PAYMENT-SIGNATURE": b64Json({ sig: "mock" }) },
+    }),
+    {},
+    fallbackFetch
+  );
+  assert.equal(rSslFallback.status, 200);
+  const sslFallbackJson = await rSslFallback.json();
+  assert.equal(sslFallbackJson.result.ct_provider, "certspotter");
+  assert.equal(sslFallbackJson.result.ct_source_status, "ok");
+  assert.equal(sslFallbackJson.result.certificates_analyzed, 1);
+  assert.equal(sslFallbackJson.result.has_wildcard_cert, true);
+
+  console.log("ALL 9 x402-domain-intel TESTS PASSED");
 }
 
 runTests().catch((err) => {
