@@ -889,8 +889,90 @@ function mcpPaymentRequiredResponse(id, resourceUrl, meta, params = {}) {
   );
 }
 
-async function settleWithSingleFacilitator(facUrl, body, fetchFn) {
+const _ED25519_PKCS8_PREFIX = new Uint8Array([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+  0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+]);
+let _payAiJwtCache = { keyId: "", token: "", exp: 0 };
+
+function _toBase64Url(bytes) {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function _decodeEd25519Pkcs8(rawSecret) {
+  const s = String(rawSecret || "").trim();
+  if (!s) return null;
+  let bytes;
+  if (s.includes("BEGIN PRIVATE KEY")) {
+    const b64 = s.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+    const bin = atob(b64);
+    bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  } else if (/^(?:0x)?[0-9a-fA-F]{64}(?:[0-9a-fA-F]{64})?$/.test(s)) {
+    const h = s.startsWith("0x") ? s.slice(2) : s;
+    bytes = new Uint8Array(h.length / 2);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
+  } else {
+    const norm = s.replace(/-/g, "+").replace(/_/g, "/");
+    const pad = norm + "=".repeat((4 - (norm.length % 4)) % 4);
+    const bin = atob(pad);
+    bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  }
+  if (bytes.length === 32 || bytes.length === 64) {
+    const out = new Uint8Array(48);
+    out.set(_ED25519_PKCS8_PREFIX, 0);
+    out.set(bytes.subarray(0, 32), 16);
+    return out;
+  }
+  return bytes;
+}
+
+export async function buildPayAiAuthHeader(env, facUrl) {
+  if (!env || !env.PAYAI_API_KEY_ID || !env.PAYAI_API_KEY_SECRET) return null;
+  let host = "";
+  try {
+    host = new URL(String(facUrl || "")).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  if (host !== "facilitator.payai.network" && !host.endsWith(".payai.network")) return null;
+  const keyId = String(env.PAYAI_API_KEY_ID).trim();
+  const now = Math.floor(Date.now() / 1000);
+  if (_payAiJwtCache.keyId === keyId && _payAiJwtCache.token && _payAiJwtCache.exp - now > 30) {
+    return `Bearer ${_payAiJwtCache.token}`;
+  }
+  try {
+    const pkcs8 = _decodeEd25519Pkcs8(env.PAYAI_API_KEY_SECRET);
+    if (!pkcs8 || !globalThis.crypto || !globalThis.crypto.subtle) return null;
+    const cryptoKey = await globalThis.crypto.subtle.importKey(
+      "pkcs8",
+      pkcs8,
+      { name: "Ed25519" },
+      false,
+      ["sign"]
+    );
+    const enc = new TextEncoder();
+    const exp = now + 120;
+    const jti = typeof globalThis.crypto.randomUUID === "function"
+      ? globalThis.crypto.randomUUID()
+      : `${now}-${Math.random().toString(16).slice(2)}`;
+    const hB64 = _toBase64Url(enc.encode(JSON.stringify({ alg: "EdDSA", typ: "JWT", kid: keyId })));
+    const pB64 = _toBase64Url(enc.encode(JSON.stringify({ sub: keyId, iss: "payai-merchant", iat: now, exp, jti })));
+    const signingInput = `${hB64}.${pB64}`;
+    const sigBuf = await globalThis.crypto.subtle.sign("Ed25519", cryptoKey, enc.encode(signingInput));
+    const token = `${signingInput}.${_toBase64Url(new Uint8Array(sigBuf))}`;
+    _payAiJwtCache = { keyId, token, exp };
+    return `Bearer ${token}`;
+  } catch {
+    return null;
+  }
+}
+
+async function settleWithSingleFacilitator(facUrl, body, fetchFn, env = null) {
   const headers = { "Content-Type": "application/json" };
+  const authHeader = await buildPayAiAuthHeader(env, facUrl);
+  if (authHeader) headers["Authorization"] = authHeader;
   let vResp;
   try {
     vResp = await fetchFn(`${facUrl}/verify`, { method: "POST", headers, body: JSON.stringify(body) });
@@ -925,7 +1007,7 @@ async function settleWithSingleFacilitator(facUrl, body, fetchFn) {
   return { ok: true, facilitator: facUrl, detail: sJson };
 }
 
-export async function verifyAndSettle(paymentInput, resourceUrl, meta, facilitatorUrl, fetchFn, fallbackUrl = FALLBACK_FACILITATOR) {
+export async function verifyAndSettle(paymentInput, resourceUrl, meta, facilitatorUrl, fetchFn, fallbackUrl = FALLBACK_FACILITATOR, env = null) {
   let paymentPayload;
   if (typeof paymentInput === "object" && paymentInput !== null && !Array.isArray(paymentInput)) {
     paymentPayload = paymentInput;
@@ -947,11 +1029,11 @@ export async function verifyAndSettle(paymentInput, resourceUrl, meta, facilitat
   const serverExtensions = buildBazaarExtension(meta);
   const body = { x402Version: 2, paymentPayload, paymentRequirements, serverExtensions };
 
-  const primary = await settleWithSingleFacilitator(facilitatorUrl, body, fetchFn);
+  const primary = await settleWithSingleFacilitator(facilitatorUrl, body, fetchFn, env);
   if (primary.ok || !primary.retryable || !fallbackUrl || fallbackUrl === facilitatorUrl) {
     return primary;
   }
-  return settleWithSingleFacilitator(fallbackUrl, body, fetchFn);
+  return settleWithSingleFacilitator(fallbackUrl, body, fetchFn, env);
 }
 
 function buildOpenApiSpec(origin) {
@@ -1051,7 +1133,7 @@ function buildAgentCard(origin) {
   };
 }
 
-async function handleMcpPost(request, facilitatorUrl, fetchFn, fallbackUrl = FALLBACK_FACILITATOR) {
+async function handleMcpPost(request, facilitatorUrl, fetchFn, fallbackUrl = FALLBACK_FACILITATOR, env = null) {
   let msg;
   try {
     msg = await request.json();
@@ -1123,7 +1205,7 @@ async function handleMcpPost(request, facilitatorUrl, fetchFn, fallbackUrl = FAL
       return mcpPaymentRequiredResponse(id, resourceUrl, toolCfg.meta, params);
     }
 
-    const settlement = await verifyAndSettle(paymentInput, resourceUrl, toolCfg.meta, facilitatorUrl, fetchFn, fallbackUrl);
+    const settlement = await verifyAndSettle(paymentInput, resourceUrl, toolCfg.meta, facilitatorUrl, fetchFn, fallbackUrl, env);
     if (!settlement.ok) {
       return jsonResponse({ jsonrpc: "2.0", id, error: { code: 402, message: "Invalid or unsettled x402 payment", data: settlement.detail } }, 402);
     }
@@ -1250,7 +1332,7 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
 
   if (url.pathname === "/mcp") {
     if (request.method === "POST") {
-      return handleMcpPost(request, facilitatorUrl, fetchFn, fallbackUrl);
+      return handleMcpPost(request, facilitatorUrl, fetchFn, fallbackUrl, env);
     }
     return jsonResponse({ error: "Method Not Allowed", allowed: ["POST", "OPTIONS"] }, 405, { Allow: "POST, OPTIONS" });
   }
@@ -1298,7 +1380,7 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
     const domCheck = normalizeDomain(rawDomain);
     if (!domCheck.ok) return jsonResponse({ error: domCheck.reason }, 400);
 
-    const settlement = await verifyAndSettle(paymentHeader, canonicalResourceUrl, route.meta, facilitatorUrl, fetchFn, fallbackUrl);
+    const settlement = await verifyAndSettle(paymentHeader, canonicalResourceUrl, route.meta, facilitatorUrl, fetchFn, fallbackUrl, env);
     if (!settlement.ok) {
       return jsonResponse({ error: "Invalid or unsettled x402 payment", detail: settlement.detail }, 402);
     }
